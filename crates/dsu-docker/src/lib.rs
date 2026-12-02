@@ -1,6 +1,7 @@
 //! The Docker Engine API subset docker-swarm-updater uses, over a Unix socket: ping,
-//! inspect and update a Swarm service, list the running tasks of a service and read the
-//! updater's own Swarm service name from its container. One connection per request.
+//! inspect and update a Swarm service, list the running tasks of a service, read the
+//! updater's own Swarm service name from its container, and list and remove (never forced)
+//! the engine's local images of a repository. One connection per request.
 
 use std::path::{Path, PathBuf};
 
@@ -68,7 +69,7 @@ pub enum DockerError {
     Decode {
         /// The request, `METHOD /path`.
         request: String,
-        /// What was expected (`service`, `tasks`, `container`).
+        /// What was expected (`service`, `tasks`, `container`, `images`).
         what: &'static str,
         /// The JSON error.
         source: serde_json::Error,
@@ -88,6 +89,15 @@ pub enum DockerError {
     /// An update was refused because the service changed since it was read.
     #[error("docker update refused as out of sequence: {message}")]
     VersionConflict {
+        /// The daemon's message.
+        message: String,
+    },
+    /// An image removal was refused because a container (running or stopped) uses the image
+    /// and the reference is its last one; the updater never forces a removal.
+    #[error("docker image {reference} is in use: {message}")]
+    ImageInUse {
+        /// The reference asked to be removed.
+        reference: String,
         /// The daemon's message.
         message: String,
     },
@@ -157,6 +167,15 @@ pub struct TaskView {
     pub error: Option<String>,
 }
 
+/// An image in the engine's local store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ImageView {
+    /// The image id.
+    pub id: String,
+    /// `RepoDigests`: the `<name>@<digest>` references the image was pulled or pushed by.
+    pub repo_digests: Vec<String>,
+}
+
 /// The `{"message": ...}` body the daemon answers errors with.
 #[derive(Deserialize)]
 struct DaemonMessage {
@@ -214,6 +233,13 @@ struct RawContainerSpec {
 struct RawTaskStatus {
     state: String,
     err: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "PascalCase")]
+struct RawImage {
+    id: String,
+    repo_digests: Option<Vec<String>>,
 }
 
 #[derive(Deserialize)]
@@ -281,9 +307,17 @@ pub fn updated_spec(
 
 /// Percent-encodes everything but the RFC 3986 unreserved characters.
 fn percent_encode(text: &str) -> String {
+    percent_encode_but(text, b"")
+}
+
+/// Percent-encodes everything but the RFC 3986 unreserved characters and `keep`.
+fn percent_encode_but(text: &str, keep: &[u8]) -> String {
     let mut out = String::with_capacity(text.len());
     for byte in text.bytes() {
-        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'_' | b'~') {
+        if byte.is_ascii_alphanumeric()
+            || matches!(byte, b'-' | b'.' | b'_' | b'~')
+            || keep.contains(&byte)
+        {
             out.push(char::from(byte));
         } else {
             out.push_str(&format!("%{byte:02X}"));
@@ -485,6 +519,50 @@ impl DockerClient {
                 .and_then(Value::as_str)
                 .map(str::to_owned)
         }))
+    }
+
+    /// `GET /images/json` filtered to the local images holding a reference whose repository
+    /// name is `name` (`<registry>/<repository>`, as in `<name>@<digest>`). The daemon's
+    /// filter is a pattern, so the caller checks each reference it acts on.
+    pub async fn images(&self, name: &str) -> Result<Vec<ImageView>, DockerError> {
+        let filters = serde_json::json!({"reference": [name]});
+        let target = format!(
+            "/images/json?filters={}",
+            percent_encode(&filters.to_string())
+        );
+        let reply = self.send(Method::GET, target, None).await?;
+        if !reply.status.is_success() {
+            return Err(reply.unexpected());
+        }
+        let images: Vec<RawImage> = reply.decode("images")?;
+        Ok(images
+            .into_iter()
+            .map(|i| ImageView {
+                id: i.id,
+                repo_digests: i.repo_digests.unwrap_or_default(),
+            })
+            .collect())
+    }
+
+    /// `DELETE /images/{reference}`, never forced: the daemon removes the reference, and the
+    /// image with it once no other reference names it. [`DockerError::ImageInUse`] when a
+    /// container (running or stopped) uses the image and this is its last reference; any
+    /// other refusal, a reference no image holds (404) included, is
+    /// [`DockerError::Unexpected`]. The path keeps `/`, `:` and `@` as the Docker command
+    /// line sends them.
+    pub async fn remove_image(&self, reference: &str) -> Result<(), DockerError> {
+        let target = format!("/images/{}", percent_encode_but(reference, b"/:@"));
+        let reply = self.send(Method::DELETE, target, None).await?;
+        if reply.status.is_success() {
+            return Ok(());
+        }
+        if reply.status == StatusCode::CONFLICT {
+            return Err(DockerError::ImageInUse {
+                reference: reference.to_owned(),
+                message: reply.message(),
+            });
+        }
+        Err(reply.unexpected())
     }
 
     /// One request on a new connection; reads the whole answer, at most `max_body` bytes.

@@ -4,6 +4,7 @@
 //! change notifications, never on a timer.
 
 mod fetching;
+mod local_images;
 mod restart;
 mod retention;
 mod update;
