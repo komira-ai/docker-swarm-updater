@@ -313,7 +313,14 @@ daemon's classic image store re-creates manifests on push, so the digest would n
 4. On `converged`: the service's signed-time floor becomes this `signed_time`; every manifest of the repository that is neither
    running, nor in Swarm's `PreviousSpec`, nor among the last `keep_previous` converged digests is deleted by digest. Blobs are freed by
    the registry's own garbage collection, which needs the registry read-only and is the operator's [E] (distribution's garbage-collection
-   page).
+   page). Then the same rule cleans the Docker engine the updater talks to: `GET /images/json` filtered to
+   `<registry>/<repository>`, and for each local reference `<registry>/<repository>@<digest>` whose digest the rule does not keep,
+   `DELETE /images/<registry>/<repository>@<digest>`, never with `force`. Only that reference goes, so an image another repository also
+   names keeps it; tags and references whose digest does not parse are left alone. The engine refuses (409) a reference that is the
+   last one of an image a container uses, running or stopped: it is skipped. Unlike the registry rule, this one is not limited to the
+   digests the updater pushed, so the first converge of a service removes the old releases the engine still holds. When another
+   configured service names the same repository, the engine's images are left alone. Each removal, skip and failure is noted in the
+   record's last step; none of them changes the outcome. Other nodes of the swarm keep their own images.
 5. On `rolled_back`: `image_digest` goes into the failed list.
 
 ### 3.6 State, concurrency, restarts, self-update
@@ -397,7 +404,9 @@ not fetched. Real-world compatibility is the fixture test of 5.1. No test reads 
 - **Fake Docker API**: services with `Spec`, `Version`, `UpdateStatus` (with `StartedAt`), `PreviousSpec` and tasks; a script per test
   says how an update goes (converges, rolls back, pauses, never ends, conflicts on version, refuses, is answered 200 and dropped, keeps a
   stale terminal state), an update that leaves the task template unchanged clears the status and starts no rollout unless a task runs
-  another image (as in Swarm), the task list can fail, and it records every update body it received.
+  another image (as in Swarm), the task list can fail, and it records every update body it received. It keeps local images (a
+  settled update's image is pulled), the stopped containers that use them, and every image removal asked for; it refuses a removal
+  as the engine does (409 for the last reference of an image in use, 404 for one no image holds), and listing and removal can fail.
 - **Fake release server**: HTTPS on loopback with the test CA (`--ca-file`); files, redirects (allowed host, other host, `http`, a loop,
   six hops), errors, a short body, a stalled read. The fake resolver maps the allowed host names to a documentation address
   (203.0.113.10) and others to private or loopback addresses; the fake connector dials 203.0.113.10 to the server's loopback port, so the
@@ -426,6 +435,7 @@ not fetched. Real-world compatibility is the fixture test of 5.1. No test reads 
 | self-update | converges; new image unhealthy and Swarm rolls back; asked while another deploy runs; another deploy asked while it runs | new task settles `converged`; old image's task settles `rolled_back`; 409 `self_update_busy`; 409 `self_update_busy` |
 | local operator | Deploy with no claims as uid 0 | runs for any service; record's caller `operator (uid 0)` |
 | retention | after a converge with five earlier digests | running, previous and the last three kept; the others deleted by digest |
+| local images | a seventh converge on a host that also holds an old release never pushed, a tag, another repository, a longer repository name, an image two repositories name, an unparsable digest; an old image a stopped container uses; images that cannot be listed, removed; another service on the same repository | the engine holds the running, previous and last three of the repository and everything else untouched, never forced; skipped and noted; noted, `converged`; nothing removed, noted |
 | config | each refusal of 2.3; `--proxy-uid 0` | start refused naming the key or flag |
 | health, probe | `/v1/health` with Docker answering and not; `probe`: 200, 503, refused, timeout, non-loopback URL, `--unix` | 200, 503; 0, 1, 1, 1, refused, 0 |
 | deploy client (`dsu-deploy`) | Deploy 202 then Status to `converged`; Deploy answered `converged`; ending `failed`, `rolled_back`, `paused`, an unknown state; Deploy or Status refused; a 503 or a connection failure on Deploy, on Status; never accepted, never final within `wait-minutes` (fake clock); `wait-minutes` 0; GitHub mints no token; an answer that is not the deploy's record; a `version` of 128 and 129 bytes; no token-request bearer | exit 0, a new token per request; exit 0, no Status; exit 1 with the record's error each; exit 1 with the answer's error; retried each; exit 1 "not accepted", "still running; it continues"; waits on; exit 1, nothing sent; exit 1; accepted, exit 2; exit 2 |

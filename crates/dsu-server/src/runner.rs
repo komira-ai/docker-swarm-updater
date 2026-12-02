@@ -13,9 +13,11 @@
 //! - waiting: polling the service until [`dsu_core::swarm::judge`] settles it.
 //!
 //! The downloaded files are removed as soon as the push is over. A deploy ends `converged`
-//! (floor, converged list, retention), `rolled_back`, `paused` or `failed`. [`recover`]
+//! (floor, converged list, retention in the registry and in the Docker engine's local
+//! images), `rolled_back`, `paused` or `failed`. [`recover`]
 //! settles the records a restart finds in state `running` with the same rules.
 
+use std::collections::BTreeSet;
 use std::fmt::Display;
 use std::io;
 use std::path::{Path, PathBuf};
@@ -25,7 +27,7 @@ use std::time::Duration;
 use dsu_core::config::ServiceConfig;
 use dsu_core::ids::{Digest, ServiceName};
 use dsu_core::record::{ErrorToken, Phase, Record, State, TransitionError, enters_failed_list};
-use dsu_core::retention::to_delete;
+use dsu_core::retention::{kept, to_delete};
 use dsu_core::swarm::{self, RestartAction, Snapshot, Verdict, restart_action};
 use dsu_core::url::ReleaseUrl;
 use dsu_docker::{DockerError, ServiceView, TaskView};
@@ -636,14 +638,16 @@ impl Run {
     }
 
     /// Section 3.5 step 4: deletes the manifests the updater pushed that are no longer
-    /// wanted. Returns the digests deleted and a note about what happened.
-    async fn retire(&self) -> (Vec<Digest>, Option<String>) {
+    /// wanted, then removes the Docker engine's local images of the repository that the same
+    /// rule does not keep. Returns the digests deleted from the registry and notes about what
+    /// happened.
+    async fn retire(&self) -> (Vec<Digest>, Vec<String>) {
         let state = self.app.store.service_state(&self.service.name).await;
         let digest = &self.record.image_digest;
         let signed_time = self.record.signed_time.unwrap_or(self.record.started);
         let mut after = state;
         after.record_converged(digest.clone(), signed_time, self.record.id.clone());
-        let mut running: std::collections::BTreeSet<Digest> = self
+        let mut running: BTreeSet<Digest> = self
             .observed
             .iter()
             .flat_map(|seen| &seen.tasks)
@@ -655,12 +659,14 @@ impl Run {
             .as_ref()
             .and_then(|seen| seen.view.previous_image.as_deref())
             .and_then(image_digest);
+        let converged = after.converged_digests();
+        let keep_previous = self.app.config.keep_previous;
         let doomed = to_delete(
             &after.pushed,
             &running,
             previous.as_ref(),
-            &after.converged_digests(),
-            self.app.config.keep_previous,
+            &converged,
+            keep_previous,
         );
         let mut deleted = Vec::new();
         let mut failed = Vec::new();
@@ -686,7 +692,68 @@ impl Run {
                     .unwrap_or_default()
             )
         });
-        (deleted, note)
+        let keep = kept(&running, previous.as_ref(), &converged, keep_previous);
+        let engine = self.clean_engine(&keep).await;
+        (deleted, note.into_iter().chain(engine).collect())
+    }
+
+    /// Section 3.5 step 4 in the Docker engine: removes each local image reference
+    /// `<registry>/<repository>@<digest>` whose digest is not in `kept`, never forced. Only
+    /// that reference goes, so an image another repository also names keeps that name, and
+    /// the engine refuses (and this skips) an image a container still uses. Left alone: tag
+    /// references, digests that do not parse, and every image when another configured service
+    /// deploys the same repository (its images are not this rule's to judge). Returns a note
+    /// naming each removal, each skip and each failure.
+    async fn clean_engine(&self, kept: &BTreeSet<Digest>) -> Option<String> {
+        let name = format!("{}/{}", self.app.config.registry, self.service.repository);
+        let heading = format!("local images of {name}");
+        let sharing = self
+            .app
+            .config
+            .services
+            .iter()
+            .find(|s| s.name != self.service.name && s.repository == self.service.repository);
+        if let Some(other) = sharing {
+            return Some(format!(
+                "{heading}: none removed, service {} deploys the same repository",
+                other.name
+            ));
+        }
+        let images = match self.app.docker.images(&name).await {
+            Ok(images) => images,
+            Err(error) => return Some(format!("{heading}: cannot be listed: {error}")),
+        };
+        let prefix = format!("{name}@");
+        let doomed: BTreeSet<(Digest, &str)> = images
+            .iter()
+            .flat_map(|image| &image.repo_digests)
+            .filter_map(|reference| {
+                let digest = Digest::parse(reference.strip_prefix(&prefix)?).ok()?;
+                (!kept.contains(&digest)).then_some((digest, reference.as_str()))
+            })
+            .collect();
+        let mut removed = Vec::new();
+        let mut skipped = Vec::new();
+        let mut failed = Vec::new();
+        for (digest, reference) in doomed {
+            match self.app.docker.remove_image(reference).await {
+                Ok(()) => removed.push(digest.to_string()),
+                Err(DockerError::ImageInUse { message, .. }) => {
+                    skipped.push(format!("{digest} ({message})"));
+                }
+                Err(error) => failed.push(format!("{digest} ({error})")),
+            }
+        }
+        let parts: Vec<String> = [
+            ("removed", removed),
+            ("skipped, in use", skipped),
+            ("could not remove", failed),
+        ]
+        .into_iter()
+        .filter(|(_, list)| !list.is_empty())
+        .map(|(what, list)| format!("{what} {}", list.join(", ")))
+        .collect();
+        (!parts.is_empty()).then(|| format!("{heading}: {}", parts.join("; ")))
     }
 
     /// Ends the record: the final record first, then the state of the service (floor, lists,
@@ -703,9 +770,9 @@ impl Run {
         let mut deleted = Vec::new();
         let failure = match result {
             Ok(()) => {
-                let (gone, note) = self.retire().await;
+                let (gone, retired) = self.retire().await;
                 deleted = gone;
-                notes.extend(note);
+                notes.extend(retired);
                 self.annotate(notes)?;
                 self.record.finish_converged(now)?;
                 None
