@@ -507,7 +507,7 @@ after the hand-off for restarts, the size and free-space limits). A new error to
 | the signer's branch is unprotected, or its workflow is changed by a writer | a writer of the signer repository can sign an image | nothing in the updater; the signer repository's branch protection and review are the control; Swarm rolls back an image that fails its health check |
 | the caller's environment is opened to other branches by an admin of the calling repository | a workflow run on another branch gets the `environment` claim | the `ref` claim, matched exactly by the proxy and the updater, and the signer checks; the updater cannot see environment settings |
 | the verifier accepts a bad bundle | an attacker's image runs as the service, with its secrets and mounts | the URL rules (the asset must be in the signer's own releases) only; the digest is the caller's, so it is not an independent check |
-| the Docker socket | the updater holds the Docker API, which is root on the node and everything the node holds (every service's secrets, every service it runs) | no TCP listener; a `FROM scratch` image, read-only, all capabilities dropped; the only update body it sends is the read spec with three fields changed (a test asserts it); a socket-filtering proxy is an open question (section 9) |
+| the Docker socket | the updater holds the Docker API, which is root on the node and everything the node holds (every service's secrets, every service it runs) | no TCP listener; a `FROM scratch` image, read-only, all capabilities dropped; the only update body it sends is the read spec with three fields changed (a test asserts it); the only images it removes are references of a managed repository that the retention rule does not keep, never forced (3.5 step 4); a socket-filtering proxy is an open question (section 9) |
 | a token is captured | one request until `exp` | `jti` single use; the floor refuses older releases |
 | the docker-swarm-updater release pipeline itself | its next release deploys itself through its own caller | its own signer, claims and environment, as for any other service |
 | the reusable workflow's commit | a caller pinned to it runs that commit's client | callers pin a full commit, and the proxy and the updater match `job_workflow_ref` exactly, so a change reaches no caller until its pin moves |
@@ -515,8 +515,9 @@ after the hand-off for restarts, the size and free-space limits). A new error to
 ## 9. Open questions
 
 - Whether `sigstore-verify` verifies DSSE bundles offline as its documentation says; section 5.1, the first thing built, answers it.
-- Whether to put a socket-filtering proxy (only `GET` of services, tasks, nodes and version, and `POST /services/{id}/update`) between the
-  updater and the Docker socket. It narrows a compromised updater from "root on the node" to "any spec on a managed service", which is
+- Whether to put a socket-filtering proxy (only `GET` of services, tasks, nodes and version, `GET /images/json`, `DELETE /images/{name}`
+  without `force`, and `POST /services/{id}/update`) between the updater and the Docker socket. Without the two image calls the cleanup
+  of 3.5 step 4 notes each converge's images as not listed and removes nothing. It narrows a compromised updater from "root on the node" to "any spec on a managed service", which is
   still root-equivalent through mounts; recommended only if the update body can also be checked there.
 - More than one manager running the updater: not needed until someone asks.
 
