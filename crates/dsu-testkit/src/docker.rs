@@ -1,8 +1,10 @@
 //! A fake Docker Engine API on a Unix socket (docs/design.md section 6): services with a
 //! spec, a version, an update status, a previous spec and tasks; a script saying how the
-//! next update goes; a record of every update body received. Time is set by the test. As
-//! Swarm, an update that leaves the task template as it was clears the status and starts no
-//! rollout unless a task still runs another image.
+//! next update goes; a record of every update body received; the engine's local images and
+//! the containers that use them, and a record of every image removal asked for. Time is set
+//! by the test. As Swarm, an update that leaves the task template as it was clears the status
+//! and starts no rollout unless a task still runs another image, and a settled update's tasks
+//! pull their image into the local store.
 
 use std::collections::BTreeMap;
 use std::convert::Infallible;
@@ -189,6 +191,57 @@ impl FakeService {
     }
 }
 
+/// An image in the engine's local store, as `GET /images/json` lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FakeImage {
+    /// `Id`.
+    pub id: String,
+    /// `RepoDigests`: the `<name>@<digest>` references of the image.
+    pub repo_digests: Vec<String>,
+    /// `RepoTags`: the `<name>:<tag>` references of the image.
+    pub repo_tags: Vec<String>,
+}
+
+impl FakeImage {
+    fn references(&self) -> impl Iterator<Item = &String> {
+        self.repo_digests.iter().chain(&self.repo_tags)
+    }
+
+    fn holds(&self, reference: &str) -> bool {
+        self.references().any(|r| r == reference)
+    }
+
+    fn to_json(&self, containers: usize) -> Value {
+        json!({
+            "Id": self.id,
+            "RepoDigests": self.repo_digests,
+            "RepoTags": self.repo_tags,
+            "Containers": containers,
+        })
+    }
+}
+
+/// The repository name of an image reference: what precedes `@<digest>`, or `:<tag>` after
+/// the last `/`.
+fn reference_name(reference: &str) -> &str {
+    if let Some((name, _)) = reference.split_once('@') {
+        return name;
+    }
+    match reference.rsplit_once(':') {
+        Some((name, tag)) if !tag.contains('/') => name,
+        _ => reference,
+    }
+}
+
+/// A request to remove an image that the fake received.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecordedImageDelete {
+    /// The image name or reference in the request path.
+    pub name: String,
+    /// The query string, as sent (`force=true` would be here).
+    pub query: String,
+}
+
 /// An update request the fake received.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecordedUpdate {
@@ -209,6 +262,49 @@ struct State {
     services: Vec<FakeService>,
     containers: BTreeMap<String, BTreeMap<String, String>>,
     updates: Vec<RecordedUpdate>,
+    images: Images,
+    images_status: u16,
+    image_delete_status: u16,
+    image_deletes: Vec<RecordedImageDelete>,
+}
+
+/// The engine's local images and the containers that use them.
+#[derive(Default)]
+struct Images {
+    images: Vec<FakeImage>,
+    added: u64,
+    /// `(container id, image id)` of every container that uses an image.
+    users: Vec<(String, String)>,
+}
+
+impl Images {
+    /// Adds an image holding `references` and returns its id.
+    fn add(&mut self, references: &[&str]) -> String {
+        self.added += 1;
+        let id = format!("sha256:{:064x}", self.added);
+        let (digests, tags): (Vec<&str>, Vec<&str>) =
+            references.iter().copied().partition(|r| r.contains('@'));
+        self.images.push(FakeImage {
+            id: id.clone(),
+            repo_digests: digests.into_iter().map(str::to_owned).collect(),
+            repo_tags: tags.into_iter().map(str::to_owned).collect(),
+        });
+        id
+    }
+
+    /// As the engine does for a task that starts: the image is pulled unless it is there.
+    fn pull(&mut self, reference: &str) {
+        if !self.images.iter().any(|i| i.holds(reference)) {
+            self.add(&[reference]);
+        }
+    }
+
+    fn users_of(&self, id: &str) -> impl Iterator<Item = &String> {
+        self.users
+            .iter()
+            .filter(move |(_, image)| image == id)
+            .map(|(container, _)| container)
+    }
 }
 
 type Shared = Arc<Mutex<State>>;
@@ -242,6 +338,10 @@ impl FakeDocker {
             services: Vec::new(),
             containers: BTreeMap::new(),
             updates: Vec::new(),
+            images: Images::default(),
+            images_status: 200,
+            image_delete_status: 200,
+            image_deletes: Vec::new(),
         }));
         let served = Arc::clone(&state);
         let accept = tokio::spawn(async move {
@@ -372,6 +472,61 @@ impl FakeDocker {
     pub fn updates(&self) -> Vec<RecordedUpdate> {
         self.lock().updates.clone()
     }
+
+    /// Adds an image to the engine's local store holding `references` (those with `@` are
+    /// its `RepoDigests`, the others its `RepoTags`) and returns its id.
+    pub fn add_image(&self, references: &[&str]) -> String {
+        self.lock().images.add(references)
+    }
+
+    /// Adds a stopped container that uses the local image holding `reference`.
+    pub fn add_stopped_container(&self, id: &str, reference: &str) {
+        let mut state = self.lock();
+        let image = state
+            .images
+            .images
+            .iter()
+            .find(|i| i.holds(reference))
+            .unwrap()
+            .id
+            .clone();
+        state.images.users.push((id.to_owned(), image));
+    }
+
+    /// The engine's local images, in the order they were added.
+    pub fn images(&self) -> Vec<FakeImage> {
+        self.lock().images.images.clone()
+    }
+
+    /// Every reference of every local image, sorted.
+    pub fn image_references(&self) -> Vec<String> {
+        let mut references: Vec<String> = self
+            .lock()
+            .images
+            .images
+            .iter()
+            .flat_map(FakeImage::references)
+            .cloned()
+            .collect();
+        references.sort();
+        references
+    }
+
+    /// Sets the status `GET /images/json` answers with; any other than 200 answers an error.
+    pub fn set_images_status(&self, status: u16) {
+        self.lock().images_status = status;
+    }
+
+    /// Sets the status every image removal answers with; any other than 200 answers an
+    /// error and removes nothing.
+    pub fn set_image_delete_status(&self, status: u16) {
+        self.lock().image_delete_status = status;
+    }
+
+    /// Every image removal received, in order, done or not.
+    pub fn image_deletes(&self) -> Vec<RecordedImageDelete> {
+        self.lock().image_deletes.clone()
+    }
 }
 
 fn reply(status: u16, body: &Value) -> Response<Full<Bytes>> {
@@ -439,6 +594,14 @@ async fn handle(state: &Shared, request: Request<Incoming>) -> Response<Full<Byt
             Some(labels) => reply(200, &json!({"Config": {"Labels": labels}})),
             None => message(404, &format!("No such container: {host}")),
         },
+        (&Method::GET, ["images", "json"]) if state.images_status != 200 => {
+            message(state.images_status, "images are not available")
+        }
+        (&Method::GET, ["images", "json"]) => list_images(&state.images, query),
+        (&Method::DELETE, ["images", name @ ..]) => {
+            let name = name.join("/");
+            remove_image(&mut state, name, query)
+        }
         _ => message(404, "page not found"),
     }
 }
@@ -449,20 +612,32 @@ fn service_not_found(key: &str) -> Response<Full<Bytes>> {
 
 /// A read of a service; an update in progress advances by one step first.
 fn inspect(state: &mut State, key: &str) -> Response<Full<Bytes>> {
-    let Some(service) = state.services.iter_mut().find(|s| s.is(key)) else {
+    let State {
+        services,
+        script,
+        images,
+        ..
+    } = state;
+    let Some(service) = services.iter_mut().find(|s| s.is(key)) else {
         return service_not_found(key);
     };
     if let Some(pending) = &mut service.pending {
         pending.reads += 1;
         let (reads, started_at) = (pending.reads, pending.started_at);
-        advance(service, &state.script, reads, started_at);
+        advance(service, script, reads, started_at, images);
     }
     reply(200, &service.to_json())
 }
 
 /// The status the `reads`th read after an accepted update shows: the status from before
 /// for `stale_reads` reads, `updating` for `updating_reads` more, then the outcome.
-fn advance(service: &mut FakeService, script: &UpdateScript, reads: u32, started_at: Timestamp) {
+fn advance(
+    service: &mut FakeService,
+    script: &UpdateScript,
+    reads: u32,
+    started_at: Timestamp,
+    images: &mut Images,
+) {
     if reads <= script.stale_reads {
         return;
     }
@@ -480,14 +655,14 @@ fn advance(service: &mut FakeService, script: &UpdateScript, reads: u32, started
     match script.outcome {
         Outcome::Converges => {
             service.update_status = status("completed", "update completed");
-            settle(service);
+            settle(service, images);
         }
         Outcome::RollsBack => {
             let restored = service.previous_spec.take().unwrap();
             service.previous_spec = Some(std::mem::replace(&mut service.spec, restored));
             service.index += 1;
             service.update_status = status("rollback_completed", "rollback completed");
-            settle(service);
+            settle(service, images);
         }
         Outcome::Pauses => {
             service.update_status = status(
@@ -500,9 +675,11 @@ fn advance(service: &mut FakeService, script: &UpdateScript, reads: u32, started
     }
 }
 
-/// Every task runs the image of the spec and the update is over.
-fn settle(service: &mut FakeService) {
+/// Every task runs the image of the spec, pulled into the local store, and the update is
+/// over.
+fn settle(service: &mut FakeService, images: &mut Images) {
     let image = service.image();
+    images.pull(&image);
     for task in &mut service.tasks {
         task.image.clone_from(&image);
         "running".clone_into(&mut task.state);
@@ -576,4 +753,70 @@ fn tasks(state: &State, query: &str) -> Response<Full<Bytes>> {
         .map(FakeTask::to_json)
         .collect();
     reply(200, &Value::Array(tasks))
+}
+
+/// `GET /images/json`: the local images holding a reference whose name is one of the
+/// `reference` filter's values (none without that filter).
+fn list_images(images: &Images, query: &str) -> Response<Full<Bytes>> {
+    let filters: Value = serde_json::from_str(&query_param(query, "filters").unwrap_or_default())
+        .unwrap_or(Value::Null);
+    let names: Vec<&str> = filters["reference"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(Value::as_str)
+        .collect();
+    let listed: Vec<Value> = images
+        .images
+        .iter()
+        .filter(|image| {
+            image
+                .references()
+                .any(|r| names.contains(&reference_name(r)))
+        })
+        .map(|image| image.to_json(images.users_of(&image.id).count()))
+        .collect();
+    reply(200, &Value::Array(listed))
+}
+
+/// `DELETE /images/{name}` without `force`, as the engine answers it: the reference is
+/// removed, and the image with it once it has no reference left. A reference that is the
+/// image's last while a container uses the image is refused 409, and a name no image holds
+/// is 404.
+fn remove_image(state: &mut State, name: String, query: &str) -> Response<Full<Bytes>> {
+    state.image_deletes.push(RecordedImageDelete {
+        name: name.clone(),
+        query: query.to_owned(),
+    });
+    if state.image_delete_status != 200 {
+        return message(
+            state.image_delete_status,
+            "the image store is not available",
+        );
+    }
+    let images = &mut state.images;
+    let Some(at) = images.images.iter().position(|i| i.holds(&name)) else {
+        return message(404, &format!("No such image: {name}"));
+    };
+    let image = &images.images[at];
+    if image.references().count() == 1
+        && let Some(container) = images.users_of(&image.id).next()
+    {
+        return message(
+            409,
+            &format!(
+                "conflict: unable to remove repository reference \"{name}\" (must force) - container {container} is using its referenced image {}",
+                image.id
+            ),
+        );
+    }
+    let image = &mut images.images[at];
+    image.repo_digests.retain(|r| *r != name);
+    image.repo_tags.retain(|r| *r != name);
+    let mut answer = vec![json!({"Untagged": name})];
+    if image.references().next().is_none() {
+        answer.push(json!({"Deleted": image.id}));
+        images.images.remove(at);
+    }
+    reply(200, &Value::Array(answer))
 }
